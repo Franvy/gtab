@@ -38,18 +38,19 @@ class Gtab < Formula
 
   def caveats
     <<~EOS
-      Run this once to enable the default Ghostty-local Cmd+G:
+      Run this once to enable the default Cmd+G shortcut in Ghostty or Rex:
         gtab init
 
       Workspaces are stored in ~/.config/gtab/ by default.
       Override with: export GTAB_DIR="/your/path"
 
-      Requires Ghostty terminal: https://ghostty.org
+      Supports Ghostty (https://ghostty.org) and Rex (https://www.superlogical.com).
     EOS
   end
 
   test do
     ENV["GTAB_DIR"] = testpath/"gtab"
+    ENV["GTAB_TERMINAL"] = "ghostty"
     (testpath/"gtab").mkpath
     (testpath/"gtab/demo.applescript").write <<~APPLESCRIPT
       tell application "Ghostty"
@@ -61,6 +62,7 @@ class Gtab < Formula
     assert_match "close_tab = off", shell_output("#{bin}/gtab set")
     assert_match "ghostty_shortcut = cmd+g", shell_output("#{bin}/gtab set")
     assert_match "shortcut_mode = text", shell_output("#{bin}/gtab set")
+    assert_match "terminal = rex", shell_output("GTAB_TERMINAL=rex #{bin}/gtab set")
 
     assert_match "_gtab_launch_widget", shell_output("#{bin}/gtab shell-init zsh")
     assert_match "unsupported shell", shell_output("#{bin}/gtab shell-init tcsh 2>&1", 1)

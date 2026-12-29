@@ -2,9 +2,10 @@
 
 `gtab` now uses layered testing:
 
-- Unit tests in `src/core.rs` for workspace parsing, title normalization, launch routing, config sync, and validation logic.
+- Unit tests in `src/core.rs` for workspace parsing, title normalization, launch routing, config sync, terminal detection, and validation logic.
+- Unit tests in `src/rex.rs` for JSON parsing/serialization, Rex session layout parsing, AppleScript generation, `session.create` payload generation, and Rex `init.lua` shortcut sync.
 - Unit tests in `src/app.rs` for TUI state transitions, dialog flows, search/filter behavior, and mouse/keyboard interactions.
-- Black-box CLI tests in `tests/cli_blackbox.rs` that run the compiled `gtab` binary with isolated `GTAB_DIR`, `HOME`, and `XDG_CONFIG_HOME`.
+- Black-box CLI tests in `tests/cli_blackbox.rs` that run the compiled `gtab` binary with isolated `GTAB_DIR`, `HOME`, and `XDG_CONFIG_HOME` (covering both Ghostty and fake-`rex` CLI flows).
 
 ## Automated
 
@@ -37,7 +38,14 @@ The following scenarios still require manual verification on macOS with Ghostty:
 7. Repeat shortcut setup against a Nix/Home Manager or otherwise externally managed Ghostty config and confirm the manual-setup messaging is correct.
 8. Shell-mode shortcut: install `eval "$(gtab shell-init zsh)"`, run `gtab init`, reload Ghostty, then in a Ghostty shell run `cat -v` and press `Cmd+G` — Ghostty must emit `^[[71;9u`. Press `Ctrl+C`, type half a command, press `Cmd+G`, and confirm the TUI opens, the prompt comes back with the half-typed command intact, and neither `gtab` nor the escape sequence is left on screen or in shell history.
 
+## Manual macOS / Rex Matrix
+
+1. Inside Rex, open `gtab`, switch to Directory space (`f`), and press `Enter` on a saved directory — confirm the current block is replaced with a fresh shell in that directory without error.
+2. Save a Rex session containing multiple tabs (including custom-labeled and default-labeled windows) and split panes (`gtab save <name>`) — confirm `<name>.applescript` is written with expected directories, titles, and `equalize_splits` when panes are evenly sized.
+3. Launch a workspace saved in Ghostty or Rex from Rex (`gtab <name>` or via TUI `Enter`) — confirm a new Rex session is created with the expected tabs, splits, and working directories, and Rex focuses it without any Ghostty Accessibility warning.
+4. Run `gtab init` inside Rex (both `text` and `shell` mode) — confirm `~/.config/gtab/rex-shortcut.lua` and `~/.config/rex/init.lua` are updated, `rex config reload` succeeds, Ghostty config is untouched, and pressing `Cmd+G` opens `gtab`.
+
 ## Notes
 
-- Automated tests intentionally avoid depending on a live Ghostty instance.
-- Regressions in Ghostty AppleScript or macOS Accessibility behavior must be caught by the manual matrix above.
+- Automated tests intentionally avoid depending on a live Ghostty or Rex server instance.
+- Regressions in Ghostty AppleScript, macOS Accessibility, or live Rex server behavior must be caught by the manual matrices above.

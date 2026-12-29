@@ -1,6 +1,6 @@
 use crate::core::{
-    AppEnv, SavedDirectory, ShortcutLauncherInputSourceGuard, Workspace, WorkspacePaneLayout,
-    WorkspaceTabLayout,
+    AppEnv, SavedDirectory, ShortcutLauncherInputSourceGuard, TerminalBackend, Workspace,
+    WorkspacePaneLayout, WorkspaceTabLayout,
 };
 use anyhow::{Context, Result};
 use crossterm::{
@@ -232,30 +232,7 @@ pub fn run_tui(env: &mut AppEnv) -> Result<TuiExit> {
                             Ok(result) => {
                                 app.dialog = app.shortcut_return_dialog.clone();
                                 app.shortcut_input.clear();
-                                if result.sync.shortcut == "off" {
-                                    if result.status
-                                        == crate::core::GhosttyShortcutApplyStatus::ManualConfigRemovalRequired
-                                    {
-                                        app.set_success(
-                                            "Shortcut file removed. Also remove the include from your Ghostty config source.",
-                                        );
-                                    } else {
-                                        app.set_success(
-                                            "Ghostty-local shortcut disabled. Run `gtab init` to restore Cmd+G.",
-                                        );
-                                    }
-                                } else if result.status
-                                    == crate::core::GhosttyShortcutApplyStatus::ManualConfigRequired
-                                {
-                                    app.set_success(
-                                        "Shortcut file updated. Add the include to your Ghostty config source, then rebuild.",
-                                    );
-                                } else {
-                                    app.set_success(format!(
-                                    "Ghostty-local shortcut saved as {}. Reload Ghostty config to apply it.",
-                                    result.sync.shortcut
-                                ));
-                                }
+                                app.set_success(shortcut_apply_status_message(&result));
                             }
                             Err(error) => app.set_error(error.to_string()),
                         }
@@ -288,11 +265,56 @@ pub fn run_tui(env: &mut AppEnv) -> Result<TuiExit> {
     Ok(TuiExit::None)
 }
 
+fn shortcut_apply_status_message(result: &crate::core::GhosttyShortcutApplyResult) -> String {
+    use crate::core::GhosttyShortcutApplyStatus;
+
+    let name = result.sync.terminal.display_name();
+    match (
+        result.sync.shortcut.as_str(),
+        &result.status,
+        result.sync.terminal,
+    ) {
+        ("off", GhosttyShortcutApplyStatus::ManualConfigRemovalRequired, _) => format!(
+            "Shortcut file removed. Also remove the include from your {name} config source."
+        ),
+        ("off", _, TerminalBackend::Rex) if result.reloaded => {
+            "Rex-local shortcut disabled and Rex config reloaded. Run `gtab init` to restore Cmd+G."
+                .to_string()
+        }
+        ("off", _, _) => {
+            format!("{name}-local shortcut disabled. Run `gtab init` to restore Cmd+G.")
+        }
+        (_, GhosttyShortcutApplyStatus::ManualConfigRequired, _) => format!(
+            "Shortcut file updated. Add the include to your {name} config source, then rebuild."
+        ),
+        (key, _, TerminalBackend::Rex) if result.reloaded => {
+            format!("Rex-local shortcut saved as {key}. Reloaded Rex config.")
+        }
+        (key, _, TerminalBackend::Rex) => {
+            format!("Rex-local shortcut saved as {key}. Run `rex config reload` to apply it.")
+        }
+        (key, _, TerminalBackend::Ghostty) => {
+            format!("Ghostty-local shortcut saved as {key}. Reload Ghostty config to apply it.")
+        }
+    }
+}
+
 fn launch_workspace_from_tui(
     terminal: &mut TerminalSession,
     env: &AppEnv,
     name: &str,
 ) -> Result<Option<String>> {
+    if env.terminal == TerminalBackend::Rex {
+        terminal.suspend()?;
+        match env.launch_workspace(name) {
+            Ok(()) => return Ok(None),
+            Err(error) => {
+                terminal.resume()?;
+                return Err(error);
+            }
+        }
+    }
+
     let (frame, pending_warning) = match env.capture_frontmost_ghostty_window_frame() {
         Ok(frame) => (Some(frame), None),
         Err(error) => (
@@ -1613,11 +1635,11 @@ fn draw(frame: &mut Frame<'_>, app: &mut App, env: &AppEnv) {
         .split(inner);
 
     draw_body(frame, layout[0], app, env, &theme);
-    draw_footer(frame, layout[1], app, &theme);
+    draw_footer(frame, layout[1], app, env, &theme);
 
     match app.dialog {
         Dialog::None => {}
-        Dialog::SaveWorkspace => draw_save_workspace_dialog(frame, app, &theme),
+        Dialog::SaveWorkspace => draw_save_workspace_dialog(frame, app, env, &theme),
         Dialog::SaveDirectory => draw_save_directory_dialog(frame, app, &theme),
         Dialog::RenameWorkspace => draw_rename_workspace_dialog(frame, app, &theme),
         Dialog::RenameDirectory => draw_rename_directory_dialog(frame, app, &theme),
@@ -2414,6 +2436,10 @@ fn working_dir_label(working_dir: &str) -> String {
 
 fn quick_settings_text(_app: &App, env: &AppEnv, width: u16, theme: &Theme) -> Text<'static> {
     let shortcut = env.ghostty_shortcut_display().to_string();
+    let (status_line, scope_line) = match env.terminal {
+        TerminalBackend::Ghostty => ("same-shell in Ghostty", "Ghostty-local only"),
+        TerminalBackend::Rex => ("same-shell in Rex", "Rex-local only"),
+    };
 
     Text::from(vec![
         section_line(width, "Quick Settings", theme),
@@ -2426,8 +2452,8 @@ fn quick_settings_text(_app: &App, env: &AppEnv, width: u16, theme: &Theme) -> T
         ),
         Line::default(),
         section_line(width, "Status", theme),
-        Line::from(vec![Span::styled("same-shell in Ghostty", theme.warning)]),
-        Line::from("Ghostty-local only"),
+        Line::from(vec![Span::styled(status_line, theme.warning)]),
+        Line::from(scope_line),
         Line::default(),
         Line::from(vec![
             Span::styled("t", theme.accent),
@@ -2436,7 +2462,7 @@ fn quick_settings_text(_app: &App, env: &AppEnv, width: u16, theme: &Theme) -> T
     ])
 }
 
-fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, theme: &Theme) {
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, env: &AppEnv, theme: &Theme) {
     let status = app
         .status
         .as_ref()
@@ -2489,11 +2515,15 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, theme: &Theme) {
             Span::raw(" cancel"),
         ])
     } else if matches!(app.dialog, Dialog::Settings) {
+        let shortcut_label = match env.terminal {
+            TerminalBackend::Ghostty => " ghostty shortcut  ",
+            TerminalBackend::Rex => " rex shortcut  ",
+        };
         Line::from(vec![
             Span::styled("c", theme.accent),
             Span::raw(" toggle  "),
             Span::styled("g", theme.accent),
-            Span::raw(" ghostty shortcut  "),
+            Span::raw(shortcut_label),
             Span::styled("Esc", theme.accent),
             Span::raw(" close"),
         ])
@@ -2574,7 +2604,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, theme: &Theme) {
     frame.render_widget(Paragraph::new(keys), footer_layout[1]);
 }
 
-fn draw_save_workspace_dialog(frame: &mut Frame<'_>, app: &App, theme: &Theme) {
+fn draw_save_workspace_dialog(frame: &mut Frame<'_>, app: &App, env: &AppEnv, theme: &Theme) {
     let area = centered_rect(58, 34, frame.area());
     let inner = draw_dialog_shell(
         frame,
@@ -2583,10 +2613,20 @@ fn draw_save_workspace_dialog(frame: &mut Frame<'_>, app: &App, theme: &Theme) {
         "Enter save | Esc cancel",
         theme,
     );
+    let (section_title, description) = match env.terminal {
+        TerminalBackend::Ghostty => (
+            "Current Window",
+            "Save the frontmost Ghostty window as a workspace.",
+        ),
+        TerminalBackend::Rex => (
+            "Current Session",
+            "Save the current Rex session as a workspace.",
+        ),
+    };
     frame.render_widget(
         Paragraph::new(Text::from(vec![
-            section_line(inner.width, "Current Window", theme),
-            Line::from("Save the frontmost Ghostty window as a workspace."),
+            section_line(inner.width, section_title, theme),
+            Line::from(description),
             Line::default(),
             section_line(inner.width, "Name", theme),
             Line::from(Span::styled(
@@ -2762,13 +2802,19 @@ fn draw_delete_directory_dialog(frame: &mut Frame<'_>, app: &App, theme: &Theme)
 
 fn draw_settings_dialog(frame: &mut Frame<'_>, _app: &App, env: &AppEnv, theme: &Theme) {
     let area = centered_rect(68, 52, frame.area());
-    let inner = draw_dialog_shell(
-        frame,
-        area,
-        "Settings",
-        "c toggle | g ghostty shortcut | Esc close",
-        theme,
-    );
+    let (footer_hint, shortcut_label, scope_label) = match env.terminal {
+        TerminalBackend::Ghostty => (
+            "c toggle | g ghostty shortcut | Esc close",
+            "ghostty   ",
+            "Ghostty current shell only",
+        ),
+        TerminalBackend::Rex => (
+            "c toggle | g rex shortcut | Esc close",
+            "rex       ",
+            "Rex current shell only",
+        ),
+    };
+    let inner = draw_dialog_shell(frame, area, "Settings", footer_hint, theme);
     frame.render_widget(
         Paragraph::new(Text::from(vec![
             section_line(inner.width, "Workspace", theme),
@@ -2779,7 +2825,7 @@ fn draw_settings_dialog(frame: &mut Frame<'_>, _app: &App, env: &AppEnv, theme: 
             Line::default(),
             section_line(inner.width, "Shortcut", theme),
             Line::from(vec![
-                Span::styled("ghostty   ", theme.dim),
+                Span::styled(shortcut_label, theme.dim),
                 Span::styled(env.ghostty_shortcut_display(), theme.warning),
             ]),
             Line::from(vec![
@@ -2788,7 +2834,7 @@ fn draw_settings_dialog(frame: &mut Frame<'_>, _app: &App, env: &AppEnv, theme: 
             ]),
             Line::from(vec![
                 Span::styled("scope     ", theme.dim),
-                Span::styled("Ghostty current shell only", theme.warning),
+                Span::styled(scope_label, theme.warning),
             ]),
         ]))
         .wrap(Wrap { trim: true }),
@@ -2798,13 +2844,11 @@ fn draw_settings_dialog(frame: &mut Frame<'_>, _app: &App, env: &AppEnv, theme: 
 
 fn draw_shortcut_dialog(frame: &mut Frame<'_>, app: &App, env: &AppEnv, theme: &Theme) {
     let area = centered_rect(62, 38, frame.area());
-    let inner = draw_dialog_shell(
-        frame,
-        area,
-        "Edit Ghostty Shortcut",
-        "Enter save | Esc back",
-        theme,
-    );
+    let title = match env.terminal {
+        TerminalBackend::Ghostty => "Edit Ghostty Shortcut",
+        TerminalBackend::Rex => "Edit Rex Shortcut",
+    };
+    let inner = draw_dialog_shell(frame, area, title, "Enter save | Esc back", theme);
     let current_input = if app.shortcut_input.is_empty() {
         env.ghostty_shortcut_display()
     } else {
@@ -2831,9 +2875,14 @@ fn draw_shortcut_dialog(frame: &mut Frame<'_>, app: &App, env: &AppEnv, theme: &
 }
 
 fn shortcut_mode_hint(env: &AppEnv) -> &'static str {
-    match env.shortcut_mode() {
-        crate::core::ShortcutMode::Text => "This types `gtab` into the focused Ghostty shell.",
-        crate::core::ShortcutMode::Shell => {
+    match (env.terminal, env.shortcut_mode()) {
+        (TerminalBackend::Ghostty, crate::core::ShortcutMode::Text) => {
+            "This types `gtab` into the focused Ghostty shell."
+        }
+        (TerminalBackend::Rex, crate::core::ShortcutMode::Text) => {
+            "This types `gtab` into the focused Rex shell."
+        }
+        (_, crate::core::ShortcutMode::Shell) => {
             "This sends a silent trigger handled by `gtab shell-init`."
         }
     }
@@ -3198,6 +3247,7 @@ mod tests {
                 ghostty_shortcut: "cmd+g".to_string(),
                 shortcut_mode: crate::core::ShortcutMode::Text,
             },
+            terminal: TerminalBackend::Ghostty,
         }
     }
 
@@ -4381,6 +4431,22 @@ mod tests {
         // The longest quick settings line must not wrap at this width.
         assert!(joined.contains("same-shell in Ghostty"), "{joined}");
         assert!(joined.contains("shortcut cmd+g"), "{joined}");
+    }
+
+    #[test]
+    fn rex_terminal_renders_rex_labels_in_quick_settings_and_dialogs() {
+        let mut rex_env = env();
+        rex_env.terminal = TerminalBackend::Rex;
+        let theme = Theme::detect();
+        let app = app(vec![workspace_with_layout("alpha", leaf("/x/one"))]);
+
+        let quick = text_lines(quick_settings_text(&app, &rex_env, 32, &theme));
+        assert!(quick.iter().any(|line| line.contains("same-shell in Rex")));
+        assert!(quick.iter().any(|line| line.contains("Rex-local only")));
+        assert_eq!(
+            shortcut_mode_hint(&rex_env),
+            "This types `gtab` into the focused Rex shell."
+        );
     }
 
     #[test]

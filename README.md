@@ -4,13 +4,13 @@
 [![Platform](https://img.shields.io/badge/platform-macOS-lightgrey)](https://ghostty.org)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`gtab` is a lightweight workspace manager for [Ghostty](https://ghostty.org) on macOS.
+`gtab` is a lightweight workspace manager for [Ghostty](https://ghostty.org) and [Rex](https://www.superlogical.com/) on macOS.
 
-Save your current Ghostty window layout as a named workspace. Reopen it later with a single keystroke. That is the whole idea.
+Save your current Ghostty window or Rex session layout as a named workspace. Reopen it later with a single keystroke. That is the whole idea.
 
 <video src="https://github.com/user-attachments/assets/104aebe0-c1ba-41f7-9625-ada7d40f6733" autoplay loop muted playsinline></video>
 
-**Requirements:** macOS · [Ghostty](https://ghostty.org) · zsh, bash, or fish (for the silent shortcut)
+**Requirements:** macOS · [Ghostty](https://ghostty.org) or [Rex](https://www.superlogical.com/) · zsh, bash, or fish (for the silent shortcut)
 
 ---
 
@@ -23,9 +23,9 @@ gtab init
 
 The Homebrew build runs on Apple Silicon. On an Intel Mac, build from source (below).
 
-`gtab init` writes a managed Ghostty keybind file and includes it from your Ghostty config. Reload the config with **Cmd+Shift+,** (or restart Ghostty), then press **Cmd+G** inside any Ghostty shell to open the launcher.
+`gtab init` detects whether you are in Ghostty or Rex, writes a managed keybind file, and includes it from your terminal config (`config.ghostty` for Ghostty, `~/.config/rex/init.lua` for Rex). Reload the Ghostty config with **Cmd+Shift+,** (Rex reloads automatically via `rex config reload`), then press **Cmd+G** inside your shell to open the launcher.
 
-The first time you save or launch a workspace, macOS shows a permission prompt: `gtab` drives Ghostty through System Events to read split-pane geometry and to position the new window. Allow it once. If you dismissed the prompt, re-enable it under System Settings → Privacy & Security → Accessibility.
+In Ghostty, the first time you save or launch a workspace, macOS shows a permission prompt: `gtab` drives Ghostty through System Events to read split-pane geometry and to position the new window. Allow it once. If you dismissed the prompt, re-enable it under System Settings → Privacy & Security → Accessibility. In Rex, `gtab` talks directly to the `rex` CLI and does not require Accessibility permissions.
 
 <details>
 <summary>Build from source</summary>
@@ -89,9 +89,9 @@ gtab init
 
 ## What it does
 
-- Saves a Ghostty window as a named workspace — tabs, working directories, titles, and split panes
-- Reopens any workspace as a fresh Ghostty window with native tabs
-- Saves named directory entries, and reopens the current split as a fresh shell in that directory
+- Saves a Ghostty window or Rex session as a named workspace — tabs, working directories, titles, and split panes
+- Reopens any workspace as a fresh Ghostty window (native tabs) or Rex session (tabs and splits), with saved `.applescript` files interchangeable across both terminals
+- Saves named directory entries, and reopens the current split as a fresh shell in that directory (works in both Ghostty and Rex)
 - Launches from a keyboard-first TUI, or straight from the shell
 - Aligns the new window to your current Ghostty window's position and size
 - Renames, deletes, and searches without leaving the TUI
@@ -223,9 +223,13 @@ gtab --version           Print the version
 
 ```text
 gtab set close_tab on|off               Auto-close the launching tab after launch
-gtab set ghostty_shortcut <key>|off     Change or disable the Ghostty shortcut (e.g. cmd+shift+g)
+gtab set ghostty_shortcut <key>|off     Change or disable the shortcut (alias: `gtab set shortcut <key>|off`)
 gtab set shortcut_mode shell|text       Silent widget trigger, or type `gtab` into the shell
 ```
+
+### Terminal detection
+
+`gtab` automatically detects the active terminal from the environment (`TERM_PROGRAM=rex`, `REX_BLOCK`, or `REX_SERVER` selects Rex; otherwise Ghostty). Set `GTAB_TERMINAL=ghostty` or `GTAB_TERMINAL=rex` to override detection explicitly.
 
 ### Storage
 
@@ -233,10 +237,11 @@ Everything lives in `~/.config/gtab/`, or `$GTAB_DIR` when set:
 
 ```text
 ~/.config/gtab/
-├── <name>.applescript      A saved workspace
+├── <name>.applescript      A saved workspace (usable in both Ghostty and Rex)
 ├── dirs/<name>.path        A saved directory entry
 ├── config                  Settings
-└── ghostty-shortcut.conf   Managed Ghostty keybind file
+├── ghostty-shortcut.conf   Managed Ghostty keybind file (when initialized in Ghostty)
+└── rex-shortcut.lua        Managed Rex keybind file (when initialized in Rex)
 ```
 
 All plain text, all safe to read, edit, back up, or sync.
@@ -291,9 +296,8 @@ Rebuild/apply your config, then reload or restart Ghostty.
 
 ## How it works
 
-`gtab save` reads the current Ghostty window through Ghostty's AppleScript API. For split-pane tabs, it also queries macOS Accessibility to capture pane positions, then reconstructs the split tree. The result is a plain `.applescript` file in `~/.config/gtab/`.
-
-Launching a workspace runs that script through `osascript` to open a fresh Ghostty window and recreate the saved layout.
+- **Ghostty:** `gtab save` reads the current Ghostty window through Ghostty's AppleScript API (plus macOS Accessibility for split-pane geometry) and writes a plain `.applescript` file in `~/.config/gtab/`. Launching runs that script through `osascript` to recreate the window.
+- **Rex:** `gtab save` inspects the current Rex session via `rex session inspect --json` and per-block `process` / `pwd` calls, then writes the same canonical `.applescript` layout format so workspaces stay portable between Ghostty and Rex. Launching parses the layout and creates a Rex session atomically via `rex api call session.create -`, then focuses it in the Rex client. Directory replacement uses `rex split --cwd ... --focus` followed by `rex block close`.
 
 That is why `gtab` stays lightweight: it stores layout metadata, not live terminal session state.
 

@@ -91,8 +91,20 @@ impl TestContext {
         self.gtab_dir.join("ghostty-shortcut.conf")
     }
 
+    pub fn rex_shortcut_include_path(&self) -> PathBuf {
+        self.gtab_dir.join("rex-shortcut.lua")
+    }
+
     pub fn ghostty_config_path(&self) -> PathBuf {
         self.xdg_config_home.join("ghostty").join("config.ghostty")
+    }
+
+    pub fn rex_config_path(&self) -> PathBuf {
+        self.xdg_config_home.join("rex").join("init.lua")
+    }
+
+    pub fn root_path(&self) -> PathBuf {
+        self.root.clone()
     }
 
     pub fn write_workspace(&self, name: &str, contents: &str) {

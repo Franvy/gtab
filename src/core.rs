@@ -83,6 +83,68 @@ unsafe extern "C" {
     ) -> Boolean;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalBackend {
+    Ghostty,
+    Rex,
+}
+
+impl TerminalBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ghostty => "ghostty",
+            Self::Rex => "rex",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Ghostty => "Ghostty",
+            Self::Rex => "Rex",
+        }
+    }
+}
+
+pub fn detect_terminal_backend() -> TerminalBackend {
+    detect_terminal_backend_from(
+        env::var("GTAB_TERMINAL").ok().as_deref(),
+        env::var("TERM_PROGRAM").ok().as_deref(),
+        env::var_os("REX_BLOCK").is_some_and(|value| !value.is_empty()),
+        env::var_os("REX_SERVER").is_some_and(|value| !value.is_empty()),
+    )
+}
+
+fn detect_terminal_backend_from(
+    gtab_terminal: Option<&str>,
+    term_program: Option<&str>,
+    has_rex_block: bool,
+    has_rex_server: bool,
+) -> TerminalBackend {
+    if let Some(explicit) = gtab_terminal.map(str::trim) {
+        if explicit.eq_ignore_ascii_case("rex") {
+            return TerminalBackend::Rex;
+        }
+        if explicit.eq_ignore_ascii_case("ghostty") {
+            return TerminalBackend::Ghostty;
+        }
+    }
+
+    if let Some(program) = term_program.map(str::trim) {
+        if program.eq_ignore_ascii_case("rex") {
+            return TerminalBackend::Rex;
+        }
+        if program.eq_ignore_ascii_case("ghostty") {
+            return TerminalBackend::Ghostty;
+        }
+    }
+
+    if has_rex_block || has_rex_server {
+        return TerminalBackend::Rex;
+    }
+
+    TerminalBackend::Ghostty
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub close_tab: bool,
@@ -193,6 +255,7 @@ pub struct AppEnv {
     pub base_dir: PathBuf,
     pub config_file: PathBuf,
     pub config: Config,
+    pub terminal: TerminalBackend,
 }
 
 #[derive(Clone, Debug)]
@@ -239,11 +302,13 @@ impl AppEnv {
 
         let config_file = base_dir.join("config");
         let config = Config::load(&config_file)?;
+        let terminal = detect_terminal_backend();
 
         Ok(Self {
             base_dir,
             config_file,
             config,
+            terminal,
         })
     }
 
@@ -260,18 +325,18 @@ impl AppEnv {
     pub fn set_ghostty_shortcut(&mut self, shortcut: &str) -> Result<GhosttyShortcutApplyResult> {
         self.config.ghostty_shortcut = normalize_ghostty_shortcut(shortcut)?;
         self.write_config()?;
-        self.sync_ghostty_shortcut()
+        self.sync_active_shortcut()
     }
 
     pub fn set_shortcut_mode(&mut self, mode: &str) -> Result<GhosttyShortcutApplyResult> {
         self.config.shortcut_mode = normalize_shortcut_mode(mode)?;
         self.write_config()?;
-        self.sync_ghostty_shortcut()
+        self.sync_active_shortcut()
     }
 
     pub fn ensure_ghostty_shortcut(&self) -> Result<GhosttyShortcutApplyResult> {
         let sync = self.preview_ghostty_shortcut_sync();
-        self.sync_ghostty_shortcut_files(&sync)
+        self.sync_shortcut_files(&sync)
     }
 
     pub fn init_shortcuts(&mut self) -> Result<GhosttyShortcutApplyResult> {
@@ -280,8 +345,10 @@ impl AppEnv {
             self.config.shortcut_mode = ShortcutMode::Shell;
         }
         self.write_config()?;
-        let sync = self.sync_ghostty_shortcut()?;
-        self.cleanup_legacy_shortcut_artifacts().ok();
+        let sync = self.sync_active_shortcut()?;
+        if self.terminal == TerminalBackend::Ghostty {
+            self.cleanup_legacy_shortcut_artifacts().ok();
+        }
         Ok(sync)
     }
 
@@ -375,7 +442,10 @@ impl AppEnv {
 
     pub fn save_current_window(&self, name: &str) -> Result<PathBuf> {
         let path = self.workspace_path(name)?;
-        let script = capture_workspace_script()?;
+        let script = match self.terminal {
+            TerminalBackend::Ghostty => capture_workspace_script()?,
+            TerminalBackend::Rex => crate::rex::capture_workspace_script()?,
+        };
         fs::write(&path, &script).with_context(|| format!("failed to write {}", path.display()))?;
         Ok(path)
     }
@@ -503,21 +573,31 @@ impl AppEnv {
 
     pub fn open_directory_in_focused_terminal(&self, path: &Path) -> Result<()> {
         self.validate_directory_target(path)?;
-        let command = render_ghostty_direct_cd_command(path);
-        let script = build_ghostty_cd_script(&command);
-        run_osascript(&script).with_context(
-            || "failed to open directory in Ghostty (check Automation permissions for osascript)",
-        )?;
-        Ok(())
+        match self.terminal {
+            TerminalBackend::Ghostty => {
+                let command = render_ghostty_direct_cd_command(path);
+                let script = build_ghostty_cd_script(&command);
+                run_osascript(&script).with_context(|| {
+                    "failed to open directory in Ghostty (check Automation permissions for osascript)"
+                })?;
+                Ok(())
+            }
+            TerminalBackend::Rex => crate::rex::open_directory_in_focused_block(path),
+        }
     }
 
     pub fn replace_directory_in_focused_terminal(&self, path: &Path) -> Result<()> {
         self.validate_directory_target(path)?;
-        let script = build_ghostty_replace_directory_script(path);
-        run_osascript(&script).with_context(|| {
-            "failed to replace the focused Ghostty split (check Automation permissions for osascript)"
-        })?;
-        Ok(())
+        match self.terminal {
+            TerminalBackend::Ghostty => {
+                let script = build_ghostty_replace_directory_script(path);
+                run_osascript(&script).with_context(|| {
+                    "failed to replace the focused Ghostty split (check Automation permissions for osascript)"
+                })?;
+                Ok(())
+            }
+            TerminalBackend::Rex => crate::rex::replace_directory_in_focused_block(path),
+        }
     }
 
     pub fn launch_workspace(&self, name: &str) -> Result<()> {
@@ -526,7 +606,17 @@ impl AppEnv {
             bail!("workspace '{name}' not found");
         }
 
-        self.launch_workspace_script_path(&path)?;
+        match self.terminal {
+            TerminalBackend::Ghostty => {
+                self.launch_workspace_script_path(&path)?;
+            }
+            TerminalBackend::Rex => {
+                let script = fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read {}", path.display()))?;
+                let tabs = parse_rex_launch_tabs(&script);
+                crate::rex::launch_workspace(name, &tabs)?;
+            }
+        }
         self.finish_workspace_launch()?;
         Ok(())
     }
@@ -536,6 +626,11 @@ impl AppEnv {
         name: &str,
         frame: &WindowFrame,
     ) -> Result<Option<String>> {
+        if self.terminal == TerminalBackend::Rex {
+            self.launch_workspace(name)?;
+            return Ok(None);
+        }
+
         let path = self.workspace_path(name)?;
         if !path.exists() {
             bail!("workspace '{name}' not found");
@@ -627,6 +722,7 @@ impl AppEnv {
 
     pub fn preview_ghostty_shortcut_sync(&self) -> GhosttyShortcutSync {
         GhosttyShortcutSync {
+            terminal: TerminalBackend::Ghostty,
             config_path: resolve_ghostty_config_path().unwrap_or_else(|_| {
                 home_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
@@ -638,83 +734,106 @@ impl AppEnv {
         }
     }
 
-    fn sync_ghostty_shortcut(&self) -> Result<GhosttyShortcutApplyResult> {
-        let sync = self.preview_ghostty_shortcut_sync();
-        self.sync_ghostty_shortcut_files(&sync)
+    pub fn preview_rex_shortcut_sync(&self) -> GhosttyShortcutSync {
+        GhosttyShortcutSync {
+            terminal: TerminalBackend::Rex,
+            config_path: crate::rex::resolve_rex_config_path().unwrap_or_else(|_| {
+                home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".config/rex/init.lua")
+            }),
+            include_path: self.base_dir.join(crate::rex::REX_SHORTCUT_INCLUDE_NAME),
+            shortcut: self.config.ghostty_shortcut.clone(),
+            mode: self.config.shortcut_mode,
+        }
     }
 
-    fn sync_ghostty_shortcut_files(
+    pub fn preview_shortcut_sync(&self) -> GhosttyShortcutSync {
+        match self.terminal {
+            TerminalBackend::Ghostty => self.preview_ghostty_shortcut_sync(),
+            TerminalBackend::Rex => self.preview_rex_shortcut_sync(),
+        }
+    }
+
+    fn sync_active_shortcut(&self) -> Result<GhosttyShortcutApplyResult> {
+        let primary = self.sync_shortcut_files(&self.preview_shortcut_sync())?;
+        let secondary = match self.terminal {
+            TerminalBackend::Ghostty => self.preview_rex_shortcut_sync(),
+            TerminalBackend::Rex => self.preview_ghostty_shortcut_sync(),
+        };
+        if secondary.include_path.exists() {
+            let _ = self.sync_shortcut_files(&secondary);
+        }
+        Ok(primary)
+    }
+
+    fn sync_shortcut_files(
         &self,
         sync: &GhosttyShortcutSync,
     ) -> Result<GhosttyShortcutApplyResult> {
-        if is_shortcut_disabled(&self.config.ghostty_shortcut) {
-            let config_result =
-                sync_ghostty_include_reference(&sync.config_path, &sync.include_path, false)?;
-            let include_removed = remove_file_if_exists(&sync.include_path)?;
-            let (status, reason) = match config_result {
-                GhosttyConfigSync::Updated => (GhosttyShortcutApplyStatus::UpdatedConfig, None),
-                GhosttyConfigSync::Unchanged => {
-                    let status = if include_removed {
-                        GhosttyShortcutApplyStatus::UpdatedConfig
-                    } else {
-                        GhosttyShortcutApplyStatus::AlreadyConfigured
-                    };
-                    (status, None)
-                }
-                GhosttyConfigSync::ManualConfigRequired { reason } => (
-                    GhosttyShortcutApplyStatus::ManualConfigRemovalRequired,
-                    Some(reason),
+        let enabled = !is_shortcut_disabled(&self.config.ghostty_shortcut);
+        let (config_result, file_changed) = if enabled {
+            let content = match sync.terminal {
+                TerminalBackend::Ghostty => build_ghostty_shortcut_include(
+                    &self.config.ghostty_shortcut,
+                    self.config.shortcut_mode,
+                ),
+                TerminalBackend::Rex => crate::rex::build_rex_shortcut_include(
+                    &self.config.ghostty_shortcut,
+                    self.config.shortcut_mode,
                 ),
             };
-            return Ok(GhosttyShortcutApplyResult {
-                sync: sync.clone(),
-                status,
-                reason,
-            });
-        }
+            let changed = write_file_if_changed(&sync.include_path, &content)?;
+            let config = sync_terminal_include_reference(
+                sync.terminal,
+                &sync.config_path,
+                &sync.include_path,
+                true,
+            )?;
+            (config, changed)
+        } else {
+            let config = sync_terminal_include_reference(
+                sync.terminal,
+                &sync.config_path,
+                &sync.include_path,
+                false,
+            )?;
+            let removed = remove_file_if_exists(&sync.include_path)?;
+            (config, removed)
+        };
 
-        let include_changed = self.write_ghostty_shortcut_include(&sync.include_path)?;
-        let config_result =
-            sync_ghostty_include_reference(&sync.config_path, &sync.include_path, true)?;
-        let (status, reason) = match config_result {
-            GhosttyConfigSync::Updated => (GhosttyShortcutApplyStatus::UpdatedConfig, None),
-            GhosttyConfigSync::Unchanged => {
-                let status = if include_changed {
+        let (status, reason, should_reload) = match config_result {
+            GhosttyConfigSync::Updated => (GhosttyShortcutApplyStatus::UpdatedConfig, None, true),
+            GhosttyConfigSync::Unchanged => (
+                if file_changed {
                     GhosttyShortcutApplyStatus::UpdatedConfig
                 } else {
                     GhosttyShortcutApplyStatus::AlreadyConfigured
-                };
-                (status, None)
-            }
+                },
+                None,
+                enabled || file_changed,
+            ),
             GhosttyConfigSync::ManualConfigRequired { reason } => (
-                GhosttyShortcutApplyStatus::ManualConfigRequired,
+                if enabled {
+                    GhosttyShortcutApplyStatus::ManualConfigRequired
+                } else {
+                    GhosttyShortcutApplyStatus::ManualConfigRemovalRequired
+                },
                 Some(reason),
+                false,
             ),
         };
+
+        let reloaded = sync.terminal == TerminalBackend::Rex
+            && should_reload
+            && crate::rex::reload_rex_config();
 
         Ok(GhosttyShortcutApplyResult {
             sync: sync.clone(),
             status,
             reason,
+            reloaded,
         })
-    }
-
-    fn write_ghostty_shortcut_include(&self, path: &Path) -> Result<bool> {
-        let content = build_ghostty_shortcut_include(
-            &self.config.ghostty_shortcut,
-            self.config.shortcut_mode,
-        );
-        if fs::read_to_string(path).ok().as_deref() == Some(content.as_str()) {
-            return Ok(false);
-        }
-
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-
-        fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))?;
-        Ok(true)
     }
 
     fn launchctl_domain(&self) -> Result<String> {
@@ -1217,7 +1336,7 @@ fn render_shell_cd_command(path: &Path) -> String {
     format!("cd -- '{}'", shell_single_quote_escape(&raw))
 }
 
-fn render_ghostty_direct_cd_command(path: &Path) -> String {
+pub(crate) fn render_ghostty_direct_cd_command(path: &Path) -> String {
     let cd_command = render_shell_cd_command(path);
     format!(" {cd_command}")
 }
@@ -1241,7 +1360,7 @@ fn build_ghostty_replace_directory_script(path: &Path) -> String {
     )
 }
 
-fn is_shortcut_disabled(shortcut: &str) -> bool {
+pub(crate) fn is_shortcut_disabled(shortcut: &str) -> bool {
     matches!(shortcut.trim(), "off" | "none" | "disabled")
 }
 
@@ -1553,7 +1672,7 @@ fn serialize_captured_tab_surfaces(rows: &[CapturedTabSurface]) -> String {
     out
 }
 
-fn normalize_captured_tab_title(raw: &str) -> String {
+pub(crate) fn normalize_captured_tab_title(raw: &str) -> String {
     let mut title = raw.trim().to_string();
 
     loop {
@@ -1587,7 +1706,7 @@ fn strip_spinner_prefix(value: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn looks_like_shell_default_title(raw: &str, _working_dir: &str) -> bool {
+pub(crate) fn looks_like_shell_default_title(raw: &str, _working_dir: &str) -> bool {
     let title = normalize_captured_tab_title(raw);
     if title.is_empty() {
         return true;
@@ -1832,185 +1951,241 @@ fn parse_workspace_tabs(script: &str) -> Vec<WorkspaceTab> {
         .collect()
 }
 
-fn parse_workspace_layout(script: &str) -> Vec<WorkspaceTabLayout> {
+fn parse_script_tabs(script: &str) -> Vec<crate::rex::RexLaunchTab> {
+    use crate::rex::{PaneTree, RexLaunchLeaf, RexLaunchTab, SplitAxis};
     use std::collections::HashMap;
 
     #[derive(Clone, Debug)]
     enum Node {
-        Leaf { wd: String },
-        SplitRight { left: usize, right: usize },
-        SplitDown { top: usize, bottom: usize },
+        Leaf(RexLaunchLeaf),
+        Split {
+            axis: SplitAxis,
+            before: usize,
+            after: usize,
+        },
     }
 
-    #[derive(Clone, Debug)]
     struct TabBuilder {
         root: usize,
         root_var: String,
         title: Option<String>,
+        equalized: bool,
         nodes: Vec<Node>,
         var_to_leaf: HashMap<String, usize>,
     }
 
     fn parse_var_index(var: &str) -> Option<usize> {
-        let digits_pos = var.find(|ch: char| ch.is_ascii_digit())?;
-        var[digits_pos..].parse::<usize>().ok()
+        let pos = var.find(|ch: char| ch.is_ascii_digit())?;
+        var[pos..].parse().ok()
     }
 
     fn parse_root_pane_var(line: &str) -> Option<String> {
-        let rest = line.strip_prefix("set ")?;
-        let (var, after) = rest.split_once(" to focused terminal of ")?;
-        // tab roots in gtab-generated scripts look like:
-        // - selected tab of win
-        // - focused terminal of newtabX / tabX
-        if !after.starts_with("selected tab of win")
-            && !after.starts_with("newtab")
-            && !after.starts_with("tab")
-        {
-            return None;
-        }
-        Some(var.trim().to_string())
+        let (var, after) = line
+            .strip_prefix("set ")?
+            .split_once(" to focused terminal of ")?;
+        (after.starts_with("selected tab of win")
+            || after.starts_with("newtab")
+            || after.starts_with("tab"))
+        .then(|| var.trim().to_string())
     }
 
-    fn parse_split(line: &str) -> Option<(String, String, bool, usize)> {
-        // set p<new> to split p<target> direction right|down with configuration cfg<idx>
-        let rest = line.strip_prefix("set ")?;
-        let (new_var, rest) = rest.split_once(" to split ")?;
+    fn parse_split(line: &str) -> Option<(String, String, SplitAxis, usize)> {
+        let (new_var, rest) = line.strip_prefix("set ")?.split_once(" to split ")?;
         let (target_var, rest) = rest.split_once(" direction ")?;
         let (dir, rest) = rest.split_once(" with configuration cfg")?;
-        let cfg_index = rest.trim().parse::<usize>().ok()?;
-
-        let is_right = match dir.trim() {
-            "right" => true,
-            "down" => false,
+        let axis = match dir.trim() {
+            "right" => SplitAxis::Right,
+            "down" => SplitAxis::Down,
             _ => return None,
         };
-
         Some((
             new_var.trim().to_string(),
             target_var.trim().to_string(),
-            is_right,
-            cfg_index,
+            axis,
+            rest.trim().parse().ok()?,
         ))
     }
 
     fn parse_set_tab_title(line: &str) -> Option<(String, String)> {
-        let rest = line.strip_prefix("perform action \"set_tab_title:")?;
-        let quoted = format!("\"{rest}");
+        let quoted = format!(
+            "\"{}",
+            line.strip_prefix("perform action \"set_tab_title:")?
+        );
         let (title, after_title) = parse_apple_string_prefix(&quoted)?;
-        let after_on = after_title.strip_prefix(" on ")?;
-        let var = after_on.trim();
-        Some((var.to_string(), title))
+        Some((after_title.strip_prefix(" on ")?.trim().to_string(), title))
     }
 
-    let mut cfg_wd: HashMap<usize, String> = HashMap::new();
-    for line in script.lines() {
-        let trimmed = line.trim();
-        if let Some((index, working_dir)) =
-            parse_indexed_assignment(trimmed, "set initial working directory of cfg", " to ")
-        {
-            cfg_wd.insert(index, working_dir);
+    fn build_tree(nodes: &[Node], index: usize) -> PaneTree<RexLaunchLeaf> {
+        match &nodes[index] {
+            Node::Leaf(leaf) => PaneTree::Leaf(leaf.clone()),
+            Node::Split {
+                axis,
+                before,
+                after,
+            } => PaneTree::Split {
+                axis: *axis,
+                before: Box::new(build_tree(nodes, *before)),
+                after: Box::new(build_tree(nodes, *after)),
+            },
         }
     }
+
+    let mut cfg_wd = HashMap::new();
+    let mut cfg_cmd = HashMap::new();
+    let mut cfg_input = HashMap::new();
+    for line in script.lines().map(str::trim) {
+        if let Some((i, v)) =
+            parse_indexed_assignment(line, "set initial working directory of cfg", " to ")
+        {
+            cfg_wd.insert(i, v);
+        } else if let Some((i, v)) = parse_indexed_assignment(line, "set command of cfg", " to ") {
+            cfg_cmd.insert(i, v);
+        } else if let Some((i, v)) =
+            parse_indexed_assignment(line, "set initial input of cfg", " to ")
+        {
+            cfg_input.insert(i, v);
+        }
+    }
+
+    let make_leaf = |index: usize| RexLaunchLeaf {
+        working_dir: cfg_wd.get(&index).cloned().unwrap_or_default(),
+        command: cfg_cmd.get(&index).cloned(),
+        initial_input: cfg_input.get(&index).cloned(),
+    };
 
     let mut tabs: Vec<TabBuilder> = Vec::new();
     let mut current_tab: Option<usize> = None;
 
-    for line in script.lines() {
-        let trimmed = line.trim();
-
-        if let Some(root_var) = parse_root_pane_var(trimmed) {
+    for line in script.lines().map(str::trim) {
+        if let Some(root_var) = parse_root_pane_var(line) {
             let cfg_index = parse_var_index(&root_var).unwrap_or(0);
-            let wd = cfg_wd.get(&cfg_index).cloned().unwrap_or_default();
-            let mut nodes = Vec::new();
-            nodes.push(Node::Leaf { wd });
             let mut var_to_leaf = HashMap::new();
             var_to_leaf.insert(root_var.clone(), 0);
             tabs.push(TabBuilder {
                 root: 0,
                 root_var,
                 title: None,
-                nodes,
+                equalized: false,
+                nodes: vec![Node::Leaf(make_leaf(cfg_index))],
                 var_to_leaf,
             });
             current_tab = Some(tabs.len() - 1);
             continue;
         }
 
-        if let Some(tab_index) = current_tab {
-            if let Some((var, title)) = parse_set_tab_title(trimmed) {
-                if var == tabs[tab_index].root_var {
-                    tabs[tab_index].title = Some(title);
-                }
-                continue;
+        let Some(tab) = current_tab.and_then(|i| tabs.get_mut(i)) else {
+            continue;
+        };
+
+        if let Some((var, title)) = parse_set_tab_title(line) {
+            if var == tab.root_var {
+                tab.title = Some(title);
             }
-
-            if let Some((new_var, target_var, is_right, cfg_index)) = parse_split(trimmed) {
-                let Some(&target_leaf) = tabs[tab_index].var_to_leaf.get(&target_var) else {
-                    continue;
-                };
-
-                let target_wd = match &tabs[tab_index].nodes[target_leaf] {
-                    Node::Leaf { wd } => wd.clone(),
-                    _ => continue,
-                };
-                let new_wd = cfg_wd.get(&cfg_index).cloned().unwrap_or_default();
-                let left_or_top = tabs[tab_index].nodes.len();
-                tabs[tab_index].nodes.push(Node::Leaf { wd: target_wd });
-                let right_or_bottom = tabs[tab_index].nodes.len();
-                tabs[tab_index].nodes.push(Node::Leaf { wd: new_wd });
-
-                tabs[tab_index].nodes[target_leaf] = if is_right {
-                    Node::SplitRight {
-                        left: left_or_top,
-                        right: right_or_bottom,
-                    }
-                } else {
-                    Node::SplitDown {
-                        top: left_or_top,
-                        bottom: right_or_bottom,
-                    }
-                };
-
-                // After a split, the original variable still refers to the original pane.
-                tabs[tab_index].var_to_leaf.insert(target_var, left_or_top);
-                tabs[tab_index].var_to_leaf.insert(new_var, right_or_bottom);
+        } else if let Some(var) = line.strip_prefix("perform action \"equalize_splits\" on ") {
+            if var.trim() == tab.root_var {
+                tab.equalized = true;
             }
-        }
-    }
-
-    fn build_layout(nodes: &[Node], index: usize) -> WorkspacePaneLayout {
-        match &nodes[index] {
-            Node::Leaf { wd } => WorkspacePaneLayout::Leaf {
-                working_dir: wd.clone(),
-            },
-            Node::SplitRight { left, right } => WorkspacePaneLayout::SplitRight {
-                left: Box::new(build_layout(nodes, *left)),
-                right: Box::new(build_layout(nodes, *right)),
-            },
-            Node::SplitDown { top, bottom } => WorkspacePaneLayout::SplitDown {
-                top: Box::new(build_layout(nodes, *top)),
-                bottom: Box::new(build_layout(nodes, *bottom)),
-            },
+        } else if let Some((new_var, target_var, axis, cfg_index)) = parse_split(line)
+            && let Some(&target_leaf) = tab.var_to_leaf.get(&target_var)
+            && let Node::Leaf(target_data) = tab.nodes[target_leaf].clone()
+        {
+            let before = tab.nodes.len();
+            tab.nodes.push(Node::Leaf(target_data));
+            let after = tab.nodes.len();
+            tab.nodes.push(Node::Leaf(make_leaf(cfg_index)));
+            tab.nodes[target_leaf] = Node::Split {
+                axis,
+                before,
+                after,
+            };
+            // After a split, the original variable still refers to the original pane.
+            tab.var_to_leaf.insert(target_var, before);
+            tab.var_to_leaf.insert(new_var, after);
         }
     }
 
     tabs.into_iter()
+        .map(|tab| RexLaunchTab {
+            explicit_title: tab.title.filter(|title| !title.is_empty()),
+            equalized: tab.equalized,
+            root: build_tree(&tab.nodes, tab.root),
+        })
+        .collect()
+}
+
+fn parse_workspace_layout(script: &str) -> Vec<WorkspaceTabLayout> {
+    use crate::rex::{PaneTree, RexLaunchLeaf, SplitAxis};
+
+    fn to_workspace_pane(node: &PaneTree<RexLaunchLeaf>) -> WorkspacePaneLayout {
+        match node {
+            PaneTree::Leaf(leaf) => WorkspacePaneLayout::Leaf {
+                working_dir: leaf.working_dir.clone(),
+            },
+            PaneTree::Split {
+                axis: SplitAxis::Right,
+                before,
+                after,
+            } => WorkspacePaneLayout::SplitRight {
+                left: Box::new(to_workspace_pane(before)),
+                right: Box::new(to_workspace_pane(after)),
+            },
+            PaneTree::Split {
+                axis: SplitAxis::Down,
+                before,
+                after,
+            } => WorkspacePaneLayout::SplitDown {
+                top: Box::new(to_workspace_pane(before)),
+                bottom: Box::new(to_workspace_pane(after)),
+            },
+        }
+    }
+
+    fn root_wd(node: &PaneTree<RexLaunchLeaf>) -> &str {
+        match node {
+            PaneTree::Leaf(leaf) => leaf.working_dir.as_str(),
+            PaneTree::Split { before, .. } => root_wd(before),
+        }
+    }
+
+    parse_script_tabs(script)
+        .into_iter()
         .enumerate()
         .map(|(index, tab)| {
-            let root_wd =
-                tab.var_to_leaf
-                    .get(&tab.root_var)
-                    .and_then(|leaf| match &tab.nodes[*leaf] {
-                        Node::Leaf { wd } => Some(wd.as_str()),
-                        _ => None,
-                    });
+            let title = tab
+                .explicit_title
+                .unwrap_or_else(|| fallback_tab_name(index + 1, Some(root_wd(&tab.root))));
             WorkspaceTabLayout {
-                title: tab
-                    .title
-                    .filter(|title| !title.is_empty())
-                    .unwrap_or_else(|| fallback_tab_name(index + 1, root_wd)),
-                root: build_layout(&tab.nodes, tab.root),
+                title,
+                root: to_workspace_pane(&tab.root),
             }
+        })
+        .collect()
+}
+
+fn parse_rex_launch_tabs(script: &str) -> Vec<crate::rex::RexLaunchTab> {
+    use crate::rex::{PaneTree, RexLaunchLeaf, RexLaunchTab};
+
+    let tabs = parse_script_tabs(script);
+    if !tabs.is_empty() {
+        return tabs
+            .into_iter()
+            .map(|mut tab| {
+                tab.explicit_title = tab.explicit_title.filter(|t| !t.trim().is_empty());
+                tab
+            })
+            .collect();
+    }
+
+    parse_workspace_rows(script)
+        .into_iter()
+        .map(|row| RexLaunchTab {
+            explicit_title: (!row.title.trim().is_empty()).then_some(row.title),
+            equalized: false,
+            root: PaneTree::Leaf(RexLaunchLeaf {
+                working_dir: row.working_dir,
+                command: None,
+                initial_input: None,
+            }),
         })
         .collect()
 }
@@ -2124,7 +2299,7 @@ fn fallback_tab_name(index: usize, working_dir: Option<&str>) -> String {
         .unwrap_or_else(|| working_dir.to_string())
 }
 
-fn apple_escape(value: &str) -> String {
+pub(crate) fn apple_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
@@ -2147,64 +2322,115 @@ fn render_ghostty_include_config_line(include_path: &Path) -> String {
     format!("config-file = \"{}\"", include_path.display())
 }
 
+struct IncludeStyle {
+    comment: &'static str,
+    external_reason: &'static str,
+    matches_line: fn(&str, &Path) -> bool,
+    render_line: fn(&Path) -> String,
+}
+
+fn include_style(terminal: TerminalBackend) -> IncludeStyle {
+    match terminal {
+        TerminalBackend::Ghostty => IncludeStyle {
+            comment: "# gtab managed include",
+            external_reason: GHOSTTY_EXTERNAL_CONFIG_REASON,
+            matches_line: is_gtab_include_reference_line,
+            render_line: render_ghostty_include_config_line,
+        },
+        TerminalBackend::Rex => IncludeStyle {
+            comment: crate::rex::REX_MANAGED_INCLUDE_COMMENT,
+            external_reason: crate::rex::REX_EXTERNAL_CONFIG_REASON,
+            matches_line: crate::rex::is_rex_include_reference_line,
+            render_line: crate::rex::render_rex_include_config_line,
+        },
+    }
+}
+
+fn write_file_if_changed(path: &Path, content: &str) -> Result<bool> {
+    if fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(true)
+}
+
+#[cfg(test)]
 fn sync_ghostty_include_reference(
     config_path: &Path,
     include_path: &Path,
     enabled: bool,
 ) -> Result<GhosttyConfigSync> {
-    if enabled {
-        if let Some(parent) = config_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
+    sync_terminal_include_reference(TerminalBackend::Ghostty, config_path, include_path, enabled)
+}
+
+fn sync_terminal_include_reference(
+    terminal: TerminalBackend,
+    config_path: &Path,
+    include_path: &Path,
+    enabled: bool,
+) -> Result<GhosttyConfigSync> {
+    let style = include_style(terminal);
+    if enabled && let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
     }
 
     let existing = match fs::read_to_string(config_path) {
         Ok(existing) => existing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if enabled && ghostty_config_is_externally_managed(config_path) {
+            if !enabled {
+                return Ok(GhosttyConfigSync::Unchanged);
+            }
+            if path_is_externally_managed(config_path) {
                 return Ok(GhosttyConfigSync::ManualConfigRequired {
-                    reason: GHOSTTY_EXTERNAL_CONFIG_REASON.to_string(),
+                    reason: style.external_reason.to_string(),
                 });
             }
-            if enabled {
-                let next = render_ghostty_config_with_gtab_include(&[], include_path);
-                return write_ghostty_config(config_path, next);
-            }
-            return Ok(GhosttyConfigSync::Unchanged);
+            let next = render_config_with_include(&[], include_path, &style);
+            return write_managed_config(config_path, next, style.external_reason);
         }
         Err(error) => {
             return Err(error).with_context(|| format!("failed to read {}", config_path.display()));
         }
     };
 
-    let existing_lines: Vec<String> = existing.lines().map(str::to_string).collect();
-    let stripped_lines = strip_gtab_include_reference(&existing_lines, include_path);
+    let stripped = strip_include_reference(
+        &existing.lines().map(str::to_string).collect::<Vec<_>>(),
+        include_path,
+        &style,
+    );
     let next = if enabled {
-        render_ghostty_config_with_gtab_include(&stripped_lines, include_path)
+        render_config_with_include(&stripped, include_path, &style)
     } else {
-        render_ghostty_config(&stripped_lines)
+        render_config_lines(&stripped)
     };
 
     if next == existing {
         return Ok(GhosttyConfigSync::Unchanged);
     }
-
-    if ghostty_config_is_externally_managed(config_path) {
+    if path_is_externally_managed(config_path) {
         return Ok(GhosttyConfigSync::ManualConfigRequired {
-            reason: GHOSTTY_EXTERNAL_CONFIG_REASON.to_string(),
+            reason: style.external_reason.to_string(),
         });
     }
 
-    write_ghostty_config(config_path, next)
+    write_managed_config(config_path, next, style.external_reason)
 }
 
-fn write_ghostty_config(config_path: &Path, next: String) -> Result<GhosttyConfigSync> {
+fn write_managed_config(
+    config_path: &Path,
+    next: String,
+    external_reason: &str,
+) -> Result<GhosttyConfigSync> {
     match fs::write(config_path, next) {
         Ok(()) => Ok(GhosttyConfigSync::Updated),
         Err(error) if is_manual_config_error(&error) => {
             Ok(GhosttyConfigSync::ManualConfigRequired {
-                reason: GHOSTTY_EXTERNAL_CONFIG_REASON.to_string(),
+                reason: external_reason.to_string(),
             })
         }
         Err(error) => {
@@ -2213,7 +2439,7 @@ fn write_ghostty_config(config_path: &Path, next: String) -> Result<GhosttyConfi
     }
 }
 
-fn ghostty_config_is_externally_managed(config_path: &Path) -> bool {
+fn path_is_externally_managed(config_path: &Path) -> bool {
     if config_path.starts_with(NIX_STORE_ROOT) {
         return true;
     }
@@ -2260,50 +2486,49 @@ fn is_manual_config_error(error: &io::Error) -> bool {
         || matches!(error.raw_os_error(), Some(30))
 }
 
-fn strip_gtab_include_reference(lines: &[String], include_path: &Path) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::with_capacity(lines.len());
-    let mut index = 0;
-
-    while index < lines.len() {
-        if is_gtab_include_reference_line(&lines[index], include_path) {
-            if kept.last().map(|line| line.trim()) == Some("# gtab managed include") {
+fn strip_include_reference(
+    lines: &[String],
+    include_path: &Path,
+    style: &IncludeStyle,
+) -> Vec<String> {
+    let mut kept = Vec::with_capacity(lines.len());
+    for line in lines {
+        if (style.matches_line)(line, include_path) {
+            if kept.last().map(|l: &String| l.trim()) == Some(style.comment) {
                 kept.pop();
             }
-            if kept.last().is_some_and(|line| line.trim().is_empty()) {
+            if kept.last().is_some_and(|l| l.trim().is_empty()) {
                 kept.pop();
             }
-            index += 1;
             continue;
         }
-
-        kept.push(lines[index].clone());
-        index += 1;
+        kept.push(line.clone());
     }
-
     kept
 }
 
-fn render_ghostty_config_with_gtab_include(lines: &[String], include_path: &Path) -> String {
-    let mut next = render_ghostty_config(lines);
-
+fn render_config_with_include(
+    lines: &[String],
+    include_path: &Path,
+    style: &IncludeStyle,
+) -> String {
+    let mut next = render_config_lines(lines);
     if !next.is_empty() {
         next.push('\n');
     }
-
-    next.push_str("# gtab managed include\n");
-    next.push_str(&render_ghostty_include_config_line(include_path));
+    next.push_str(style.comment);
+    next.push('\n');
+    next.push_str(&(style.render_line)(include_path));
     next.push('\n');
     next
 }
 
-fn render_ghostty_config(lines: &[String]) -> String {
+fn render_config_lines(lines: &[String]) -> String {
     if lines.is_empty() {
-        return String::new();
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
     }
-
-    let mut rendered = lines.join("\n");
-    rendered.push('\n');
-    rendered
 }
 
 fn is_gtab_include_reference_line(line: &str, include_path: &Path) -> bool {
@@ -2338,6 +2563,7 @@ fn ensure_tab_slot(tabs: &mut Vec<ParsedWorkspaceTab>, index: usize) {
 
 #[derive(Clone, Debug)]
 pub struct GhosttyShortcutSync {
+    pub terminal: TerminalBackend,
     pub config_path: PathBuf,
     pub include_path: PathBuf,
     pub shortcut: String,
@@ -2357,22 +2583,28 @@ pub struct GhosttyShortcutApplyResult {
     pub sync: GhosttyShortcutSync,
     pub status: GhosttyShortcutApplyStatus,
     pub reason: Option<String>,
+    pub reloaded: bool,
 }
 
 impl GhosttyShortcutApplyResult {
     pub fn include_config_line(&self) -> String {
-        render_ghostty_include_config_line(&self.sync.include_path)
+        match self.sync.terminal {
+            TerminalBackend::Ghostty => render_ghostty_include_config_line(&self.sync.include_path),
+            TerminalBackend::Rex => {
+                crate::rex::render_rex_include_config_line(&self.sync.include_path)
+            }
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum GhosttyConfigSync {
+pub(crate) enum GhosttyConfigSync {
     Updated,
     Unchanged,
     ManualConfigRequired { reason: String },
 }
 
-fn run_osascript(script: &str) -> Result<String> {
+pub(crate) fn run_osascript(script: &str) -> Result<String> {
     let mut child = Command::new("osascript")
         .arg("-")
         .stdin(Stdio::piped())
@@ -2446,33 +2678,50 @@ pub fn format_workspace_list(workspaces: &[Workspace]) -> String {
 
 pub fn format_settings(env: &AppEnv) -> String {
     let close_tab = if env.config.close_tab { "on" } else { "off" };
-    let ghostty = env.preview_ghostty_shortcut_sync();
-    let ghostty_note = if is_shortcut_disabled(&env.config.ghostty_shortcut) {
-        "Ghostty-local shortcut is disabled. Run `gtab init` to restore the default same-shell Cmd+G."
-            .to_string()
+    let sync = env.preview_shortcut_sync();
+    let terminal_name = env.terminal.display_name();
+    let note = if is_shortcut_disabled(&env.config.ghostty_shortcut) {
+        match env.terminal {
+            TerminalBackend::Ghostty => {
+                "Ghostty-local shortcut is disabled. Run `gtab init` to restore the default same-shell Cmd+G.".to_string()
+            }
+            TerminalBackend::Rex => {
+                "Rex shortcut is disabled. Run `gtab init` to restore the default same-shell Cmd+G.".to_string()
+            }
+        }
     } else {
         match env.config.shortcut_mode {
-            ShortcutMode::Text => "The shortcut types `gtab` into the focused Ghostty shell, so the command stays on screen. Run `gtab shell-init zsh` for a silent shortcut.".to_string(),
+            ShortcutMode::Text => format!(
+                "The shortcut types `gtab` into the focused {terminal_name} shell, so the command stays on screen. Run `gtab shell-init zsh` for a silent shortcut."
+            ),
+            ShortcutMode::Shell if env.shell_integration_installed() => {
+                "The shortcut sends an invisible trigger handled by the `gtab shell-init` widget in your shell rc.".to_string()
+            }
             ShortcutMode::Shell => {
                 let shell = detect_shell_kind().map(ShellKind::as_str).unwrap_or("zsh");
-                if env.shell_integration_installed() {
-                    "The shortcut sends an invisible trigger handled by the `gtab shell-init` widget in your shell rc.".to_string()
-                } else {
-                    format!(
-                        "WARNING: no `gtab shell-init` line found in your shell rc, so the shortcut will do nothing. Add `eval \"$(gtab shell-init {shell})\"`, or run `gtab set shortcut_mode text`."
-                    )
-                }
+                format!(
+                    "WARNING: no `gtab shell-init` line found in your shell rc, so the shortcut will do nothing. Add `eval \"$(gtab shell-init {shell})\"`, or run `gtab set shortcut_mode text`."
+                )
             }
         }
     };
 
-    format!(
-        "Settings:\n  close_tab = {close_tab}\n  ghostty_shortcut = {}\n  shortcut_mode = {}\n  ghostty_config = {}\n  ghostty_include = {}\n  {ghostty_note}",
-        env.config.ghostty_shortcut,
-        env.config.shortcut_mode.as_str(),
-        ghostty.config_path.display(),
-        ghostty.include_path.display(),
-    )
+    match env.terminal {
+        TerminalBackend::Ghostty => format!(
+            "Settings:\n  close_tab = {close_tab}\n  ghostty_shortcut = {}\n  shortcut_mode = {}\n  ghostty_config = {}\n  ghostty_include = {}\n  {note}",
+            env.config.ghostty_shortcut,
+            env.config.shortcut_mode.as_str(),
+            sync.config_path.display(),
+            sync.include_path.display(),
+        ),
+        TerminalBackend::Rex => format!(
+            "Settings:\n  terminal = rex\n  close_tab = {close_tab}\n  shortcut = {}\n  shortcut_mode = {}\n  rex_config = {}\n  rex_include = {}\n  {note}",
+            env.config.ghostty_shortcut,
+            env.config.shortcut_mode.as_str(),
+            sync.config_path.display(),
+            sync.include_path.display(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -2503,6 +2752,7 @@ mod tests {
             config_file: base_dir.join("config"),
             base_dir,
             config: Config::default(),
+            terminal: super::TerminalBackend::Ghostty,
         }
     }
 
@@ -3609,6 +3859,215 @@ end tell"#;
         restore_env_var("XDG_CONFIG_HOME", old_xdg);
         let _ = fs::remove_dir_all(&env.base_dir);
         let _ = fs::remove_dir_all(&xdg_dir);
+    }
+
+    #[test]
+    fn terminal_backend_detection_respects_override_term_program_and_rex_env() {
+        use super::{TerminalBackend, detect_terminal_backend_from};
+
+        assert_eq!(
+            detect_terminal_backend_from(None, None, false, false),
+            TerminalBackend::Ghostty
+        );
+        assert_eq!(
+            detect_terminal_backend_from(None, Some("ghostty"), true, true),
+            TerminalBackend::Ghostty
+        );
+        assert_eq!(
+            detect_terminal_backend_from(None, Some("rex"), false, false),
+            TerminalBackend::Rex
+        );
+        assert_eq!(
+            detect_terminal_backend_from(None, None, true, false),
+            TerminalBackend::Rex
+        );
+        assert_eq!(
+            detect_terminal_backend_from(None, None, false, true),
+            TerminalBackend::Rex
+        );
+        assert_eq!(
+            detect_terminal_backend_from(Some("ghostty"), Some("rex"), true, true),
+            TerminalBackend::Ghostty
+        );
+        assert_eq!(
+            detect_terminal_backend_from(Some("rex"), Some("ghostty"), false, false),
+            TerminalBackend::Rex
+        );
+    }
+
+    #[test]
+    fn parse_rex_launch_tabs_preserves_titles_splits_equalize_and_commands() {
+        use crate::rex::{PaneTree, RexLaunchLeaf, SplitAxis};
+
+        let script = r#"tell application "Ghostty"
+    activate
+
+    set cfg1 to new surface configuration
+    set initial working directory of cfg1 to "/a"
+    set win to new window with configuration cfg1
+    set p1 to focused terminal of selected tab of win
+    perform action "set_tab_title:dev" on p1
+
+    set cfg2 to new surface configuration
+    set initial working directory of cfg2 to "/b"
+    set p2 to split p1 direction right with configuration cfg2
+
+    set cfg3 to new surface configuration
+    set initial working directory of cfg3 to "/c"
+    set p3 to split p2 direction right with configuration cfg3
+    perform action "equalize_splits" on p1
+
+    set cfg4 to new surface configuration
+    set initial working directory of cfg4 to "/d"
+    set command of cfg4 to "npm run dev"
+    set newtab1 to new tab in win with configuration cfg4
+    set p4 to focused terminal of newtab1
+end tell
+"#;
+
+        let tabs = super::parse_rex_launch_tabs(script);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].explicit_title.as_deref(), Some("dev"));
+        assert!(tabs[0].equalized);
+        assert_eq!(
+            tabs[0].root,
+            PaneTree::Split {
+                axis: SplitAxis::Right,
+                before: Box::new(PaneTree::Leaf(RexLaunchLeaf {
+                    working_dir: "/a".to_string(),
+                    command: None,
+                    initial_input: None,
+                })),
+                after: Box::new(PaneTree::Split {
+                    axis: SplitAxis::Right,
+                    before: Box::new(PaneTree::Leaf(RexLaunchLeaf {
+                        working_dir: "/b".to_string(),
+                        command: None,
+                        initial_input: None,
+                    })),
+                    after: Box::new(PaneTree::Leaf(RexLaunchLeaf {
+                        working_dir: "/c".to_string(),
+                        command: None,
+                        initial_input: None,
+                    })),
+                }),
+            }
+        );
+
+        assert_eq!(tabs[1].explicit_title, None);
+        assert!(!tabs[1].equalized);
+        assert_eq!(
+            tabs[1].root,
+            PaneTree::Leaf(RexLaunchLeaf {
+                working_dir: "/d".to_string(),
+                command: Some("npm run dev".to_string()),
+                initial_input: None,
+            })
+        );
+    }
+
+    #[test]
+    fn rex_init_lua_include_sync_is_idempotent_and_reversible() {
+        let root = tempdir_path("rex-lua-sync");
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("init.lua");
+        let include_path = root.join("rex-shortcut.lua");
+        fs::write(&config_path, "rex.set(\"theme\", \"dark\")\n").unwrap();
+
+        assert_eq!(
+            super::sync_terminal_include_reference(
+                super::TerminalBackend::Rex,
+                &config_path,
+                &include_path,
+                true,
+            )
+            .unwrap(),
+            GhosttyConfigSync::Updated
+        );
+        let content = fs::read_to_string(&config_path).unwrap();
+        assert!(content.contains("rex.set(\"theme\", \"dark\")"));
+        assert!(content.contains(&crate::rex::render_rex_include_config_line(&include_path)));
+
+        assert_eq!(
+            super::sync_terminal_include_reference(
+                super::TerminalBackend::Rex,
+                &config_path,
+                &include_path,
+                true,
+            )
+            .unwrap(),
+            GhosttyConfigSync::Unchanged
+        );
+
+        assert_eq!(
+            super::sync_terminal_include_reference(
+                super::TerminalBackend::Rex,
+                &config_path,
+                &include_path,
+                false,
+            )
+            .unwrap(),
+            GhosttyConfigSync::Updated
+        );
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            "rex.set(\"theme\", \"dark\")\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rex_directory_replace_and_open_invoke_rex_cli_in_order() {
+        let root = tempdir_path("rex-dir-actions");
+        let target_dir = root.join("project");
+        let log_file = root.join("rex.log");
+        let fake_rex = root.join("fake-rex");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(
+            &fake_rex,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nprintf '{{\"block_id\":\"block:new\"}}\\n'\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_rex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let old_rex_bin = std::env::var_os("GTAB_REX_BIN");
+        let old_rex_block = std::env::var_os("REX_BLOCK");
+        unsafe {
+            std::env::set_var("GTAB_REX_BIN", &fake_rex);
+            std::env::set_var("REX_BLOCK", "block:old-123");
+        }
+
+        let mut env = test_env("rex-dir-env");
+        env.terminal = super::TerminalBackend::Rex;
+
+        env.replace_directory_in_focused_terminal(&target_dir)
+            .unwrap();
+        env.open_directory_in_focused_terminal(&target_dir).unwrap();
+
+        restore_env_var("GTAB_REX_BIN", old_rex_bin);
+        restore_env_var("REX_BLOCK", old_rex_block);
+
+        let log = fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        assert_eq!(
+            lines[0],
+            format!(
+                "split -b block:old-123 --split=right --cwd {} --focus --json",
+                target_dir.display()
+            )
+        );
+        assert_eq!(lines[1], "block close block:old-123");
+        assert!(lines[2].starts_with("block call -b block:old-123 write "));
+        assert!(lines[2].contains(&format!("cd -- '{}'", target_dir.display())));
+
+        let _ = fs::remove_dir_all(&env.base_dir);
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn tempfile_path(name: &str) -> PathBuf {

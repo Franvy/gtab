@@ -5,7 +5,8 @@ use gtab::{
     cli::{Cli, Commands},
     core::{
         AppEnv, GhosttyShortcutApplyResult, GhosttyShortcutApplyStatus, ShellKind, ShortcutMode,
-        format_settings, format_workspace_list, render_shell_init, resolve_shell_kind,
+        TerminalBackend, format_settings, format_workspace_list, render_shell_init,
+        resolve_shell_kind,
     },
 };
 use std::path::Path;
@@ -140,15 +141,24 @@ fn handle_set(env: &mut AppEnv, key: Option<&str>, value: Option<&str>) -> Resul
             let result = env.set_shortcut_mode(mode)?;
             println!("Set shortcut_mode = {}", env.shortcut_mode().as_str());
             if env.ghostty_shortcut_display() == "off" {
-                println!("Ghostty-local shortcut is currently off; run `gtab init` to enable it.");
+                match env.terminal {
+                    TerminalBackend::Ghostty => {
+                        println!(
+                            "Ghostty-local shortcut is currently off; run `gtab init` to enable it."
+                        );
+                    }
+                    TerminalBackend::Rex => {
+                        println!("Rex shortcut is currently off; run `gtab init` to enable it.");
+                    }
+                }
             } else {
                 print_enabled_shortcut_result(env, &result);
             }
             Ok(())
         }
-        (Some("ghostty_shortcut"), Some(shortcut)) => {
+        (Some(key @ ("ghostty_shortcut" | "shortcut")), Some(shortcut)) => {
             let result = env.set_ghostty_shortcut(shortcut)?;
-            println!("Set ghostty_shortcut = {}", env.ghostty_shortcut_display());
+            println!("Set {key} = {}", env.ghostty_shortcut_display());
             if env.ghostty_shortcut_display() == "off" {
                 print_disabled_shortcut_result(&result);
             } else {
@@ -163,16 +173,32 @@ fn handle_set(env: &mut AppEnv, key: Option<&str>, value: Option<&str>) -> Resul
 
 fn handle_init(env: &mut AppEnv) -> Result<()> {
     let result = env.init_shortcuts()?;
-    println!("Initialized Ghostty-local shortcut.");
-    println!("  ghostty_shortcut = {}", result.sync.shortcut);
+    let terminal_name = result.sync.terminal.display_name();
+    println!("Initialized {terminal_name}-local shortcut.");
+    let (shortcut_key, config_key, include_key) = match result.sync.terminal {
+        TerminalBackend::Ghostty => ("ghostty_shortcut", "ghostty_config", "ghostty_include"),
+        TerminalBackend::Rex => ("shortcut", "rex_config", "rex_include"),
+    };
+    println!("  {shortcut_key} = {}", result.sync.shortcut);
     println!("  shortcut_mode = {}", result.sync.mode.as_str());
-    println!("  ghostty_config = {}", result.sync.config_path.display());
-    println!("  ghostty_include = {}", result.sync.include_path.display());
+    println!("  {config_key} = {}", result.sync.config_path.display());
+    println!("  {include_key} = {}", result.sync.include_path.display());
 
     if result.status == GhosttyShortcutApplyStatus::ManualConfigRequired {
-        print_manual_config_addition(&result);
+        print_manual_config_change(&result, "Add this line to", "");
     } else {
-        println!("Reload Ghostty config or restart Ghostty, then press Cmd+G inside Ghostty.");
+        println!(
+            "{}",
+            match result.sync.terminal {
+                TerminalBackend::Ghostty => {
+                    "Reload Ghostty config or restart Ghostty, then press Cmd+G inside Ghostty."
+                }
+                TerminalBackend::Rex if result.reloaded => {
+                    "Reloaded Rex config. Press Cmd+G inside Rex to open gtab."
+                }
+                TerminalBackend::Rex => "Run `rex config reload`, then press Cmd+G inside Rex.",
+            }
+        );
     }
 
     match result.sync.mode {
@@ -213,16 +239,19 @@ fn print_shell_init_hint() {
 }
 
 fn print_enabled_shortcut_result(env: &AppEnv, result: &GhosttyShortcutApplyResult) {
+    let terminal_name = result.sync.terminal.display_name();
     println!(
-        "Managed Ghostty keybind file: {}",
+        "Managed {terminal_name} keybind file: {}",
         result.sync.include_path.display()
     );
     match result.sync.mode {
         ShortcutMode::Text => {
-            println!("This shortcut types `gtab` into the focused Ghostty shell.");
+            println!("This shortcut types `gtab` into the focused {terminal_name} shell.");
         }
         ShortcutMode::Shell => {
-            println!("This shortcut sends an invisible trigger to the focused Ghostty shell.");
+            println!(
+                "This shortcut sends an invisible trigger to the focused {terminal_name} shell."
+            );
             if !env.shell_integration_installed() {
                 println!(
                     "No `gtab shell-init` line found in your shell rc; the shortcut stays inert until you add it."
@@ -232,43 +261,63 @@ fn print_enabled_shortcut_result(env: &AppEnv, result: &GhosttyShortcutApplyResu
     }
 
     if result.status == GhosttyShortcutApplyStatus::ManualConfigRequired {
-        print_manual_config_addition(result);
+        print_manual_config_change(result, "Add this line to", "");
     } else {
-        println!("Reload Ghostty config or restart Ghostty to apply the shortcut.");
+        println!("{}", apply_reload_message(result, "apply the shortcut"));
     }
 }
 
 fn print_disabled_shortcut_result(result: &GhosttyShortcutApplyResult) {
+    let terminal_name = result.sync.terminal.display_name();
     if result.status == GhosttyShortcutApplyStatus::ManualConfigRemovalRequired {
         println!(
-            "Removed the local managed Ghostty shortcut file: {}",
+            "Removed the local managed {terminal_name} shortcut file: {}",
             result.sync.include_path.display()
         );
-        print_manual_config_removal(result);
+        print_manual_config_change(result, "Remove this line from", " to disable Cmd+G");
     } else {
-        println!("Removed managed Ghostty shortcut reference from:");
+        println!("Removed managed {terminal_name} shortcut reference from:");
         println!("  {}", result.sync.config_path.display());
-        println!("Ghostty-local shortcut is now disabled.");
-        println!("Reload Ghostty config or restart Ghostty to stop Cmd+G from typing `gtab`.");
+        println!("{terminal_name}-local shortcut is now disabled.");
+        println!(
+            "{}",
+            match result.sync.terminal {
+                TerminalBackend::Ghostty => {
+                    "Reload Ghostty config or restart Ghostty to stop Cmd+G from typing `gtab`."
+                        .to_string()
+                }
+                TerminalBackend::Rex => apply_reload_message(result, "disable the shortcut"),
+            }
+        );
     }
 }
 
-fn print_manual_config_addition(result: &GhosttyShortcutApplyResult) {
-    if let Some(reason) = &result.reason {
-        println!("{reason}");
+fn apply_reload_message(result: &GhosttyShortcutApplyResult, action: &str) -> String {
+    match result.sync.terminal {
+        TerminalBackend::Ghostty => {
+            format!("Reload Ghostty config or restart Ghostty to {action}.")
+        }
+        TerminalBackend::Rex if result.reloaded => format!("Reloaded Rex config to {action}."),
+        TerminalBackend::Rex => format!("Run `rex config reload` to {action}."),
     }
-    println!("Add this line to your Ghostty config source (for example Nix/Home Manager):");
-    println!("  {}", result.include_config_line());
-    println!("Rebuild/apply your config, then reload or restart Ghostty.");
 }
 
-fn print_manual_config_removal(result: &GhosttyShortcutApplyResult) {
+fn print_manual_config_change(
+    result: &GhosttyShortcutApplyResult,
+    instruction: &str,
+    suffix: &str,
+) {
+    let terminal_name = result.sync.terminal.display_name();
     if let Some(reason) = &result.reason {
         println!("{reason}");
     }
-    println!("Remove this line from your Ghostty config source (for example Nix/Home Manager):");
+    println!("{instruction} your {terminal_name} config source (for example Nix/Home Manager):");
     println!("  {}", result.include_config_line());
-    println!("Rebuild/apply your config, then reload or restart Ghostty to disable Cmd+G.");
+    let reload = match result.sync.terminal {
+        TerminalBackend::Ghostty => "reload or restart Ghostty",
+        TerminalBackend::Rex => "run `rex config reload`",
+    };
+    println!("Rebuild/apply your config, then {reload}{suffix}.");
 }
 
 #[cfg(test)]
