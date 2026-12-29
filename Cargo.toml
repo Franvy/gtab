@@ -1,6 +1,6 @@
 [package]
 name = "gtab"
-version = "1.8.4"
+version = "1.9.0"
 edition = "2024"
 default-run = "gtab"
 description = "Ghostty Tab Workspace Manager with an interactive TUI"
